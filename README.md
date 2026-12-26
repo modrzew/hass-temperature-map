@@ -32,7 +32,24 @@ The frontend overlay card is automatically registered - no manual resource confi
 
 ## Configuration
 
+### UI Configuration
+
+1. Go to **Settings → Devices & services → Add integration** and choose **Temperature Map**
+2. Enter the settings and walls (a JSON list, see [Wall Configuration](#wall-configuration)), then choose the sensors to show
+3. Refresh the page, then select **Configure** (the cog icon) → **Sensors** to put the sensors in the right places
+
+The sensor editor shows the walls with the sensors on top of them:
+
+- **Move** a sensor by dragging it, or with the arrow keys (hold Shift for bigger steps)
+- **Add** a sensor with the **Add sensor** button
+- **Remove** a sensor, replace it or change its label by selecting it on the map
+- Sensors that no longer exist in Home Assistant are red with an exclamation mark. Unavailable ones are gray with a dashed outline
+
+Nothing is saved until you select **Submit**.
+
 ### YAML Configuration
+
+YAML is imported once, when the map doesn't exist yet. Use the UI for any later changes.
 
 Add the following to your `configuration.yaml`:
 
@@ -253,6 +270,10 @@ custom_components/temperature_map/
 ├── coordinator.py       # DataUpdateCoordinator
 ├── image.py             # ImageEntity platform
 ├── services.yaml        # Service definitions
+├── config_flow.py       # Setup and options dialogs
+├── www/
+│   ├── sensor-map-selector.js     # Visual sensor editor
+│   └── temperature-map-overlay.js # Lovelace overlay card
 └── heatmap/             # Core algorithms
     ├── types.py         # Data classes
     ├── geometry.py      # Line intersection, wall collision

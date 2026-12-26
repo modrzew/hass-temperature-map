@@ -1,0 +1,80 @@
+{
+  "config": {
+    "abort": {
+      "already_configured": "A temperature map with this name already exists."
+    },
+    "error": {
+      "no_sensors": "Add at least one sensor."
+    },
+    "step": {
+      "user": {
+        "title": "Temperature map",
+        "data": {
+          "name": "Name",
+          "update_interval": "Update interval (minutes)",
+          "comfort_min_temp": "Lowest comfortable temperature (°C)",
+          "comfort_max_temp": "Highest comfortable temperature (°C)",
+          "ambient_temp": "Ambient temperature (°C)",
+          "show_sensor_names": "Show sensor names",
+          "show_sensor_temperatures": "Show sensor temperatures",
+          "rotation": "Rotation (degrees)"
+        }
+      },
+      "walls": {
+        "title": "Walls",
+        "description": "A JSON list of walls, for example: `{example}`",
+        "data": {
+          "walls": "Walls"
+        }
+      },
+      "sensors": {
+        "title": "Sensors",
+        "description": "Choose the sensors to show. To move them to the right place on the map, refresh the page after setup and select **Configure** on the integration.",
+        "data": {
+          "sensors": "Temperature sensors"
+        }
+      }
+    }
+  },
+  "options": {
+    "error": {
+      "no_sensors": "Add at least one sensor."
+    },
+    "step": {
+      "init": {
+        "title": "Temperature map",
+        "menu_options": {
+          "sensors": "Sensors",
+          "walls": "Walls",
+          "settings": "Settings"
+        }
+      },
+      "settings": {
+        "title": "Settings",
+        "data": {
+          "update_interval": "Update interval (minutes)",
+          "comfort_min_temp": "Lowest comfortable temperature (°C)",
+          "comfort_max_temp": "Highest comfortable temperature (°C)",
+          "ambient_temp": "Ambient temperature (°C)",
+          "show_sensor_names": "Show sensor names",
+          "show_sensor_temperatures": "Show sensor temperatures",
+          "rotation": "Rotation (degrees)"
+        }
+      },
+      "walls": {
+        "title": "Walls",
+        "description": "A JSON list of walls, for example: `{example}`",
+        "data": {
+          "walls": "Walls"
+        }
+      },
+      "sensors": {
+        "title": "Sensors",
+        "description": "Drag a sensor to move it, or select it to edit or remove it. If the map doesn't show up, refresh the page.",
+        "data": {
+          "sensors": "Sensors"
+        }
+      }
+    }
+  }
+}

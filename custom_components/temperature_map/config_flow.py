@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from typing import Any
 
 import voluptuous as vol
@@ -12,7 +13,14 @@ from homeassistant.const import CONF_NAME
 from homeassistant.core import callback
 from homeassistant.data_entry_flow import FlowResult
 from homeassistant.helpers import config_validation as cv
-from homeassistant.helpers.selector import TextSelector, TextSelectorConfig, TextSelectorType
+from homeassistant.helpers.selector import (
+    EntitySelector,
+    EntitySelectorConfig,
+    Selector,
+    TextSelector,
+    TextSelectorConfig,
+    TextSelectorType,
+)
 
 from .const import (
     CONF_AMBIENT_TEMP,
@@ -35,6 +43,8 @@ from .const import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+EXAMPLE_WALLS = '[{"x1": 50, "y1": 50, "x2": 350, "y2": 50}]'
 
 
 def validate_wall(wall: dict) -> dict:
@@ -74,17 +84,60 @@ def validate_walls_json(walls_json: str) -> list[dict]:
         raise vol.Invalid(f"Invalid JSON: {err}") from err
 
 
-def validate_sensors_json(sensors_json: str) -> list[dict]:
-    """Validate and parse sensors JSON."""
-    try:
-        sensors = json.loads(sensors_json)
-        if not isinstance(sensors, list):
-            raise vol.Invalid("Sensors must be a JSON array")
-        if not sensors:
-            raise vol.Invalid("At least one sensor is required")
-        return [validate_sensor(sensor) for sensor in sensors]
-    except json.JSONDecodeError as err:
-        raise vol.Invalid(f"Invalid JSON: {err}") from err
+class SensorMapSelector(Selector):
+    """Form field that edits sensors visually, on top of the walls.
+
+    The frontend renders a selector of type X with the element <ha-selector-X>. The one
+    for this type is defined in www/sensor-map-selector.js.
+    """
+
+    selector_type = "temperature_map_sensors"
+    CONFIG_SCHEMA = vol.Schema(
+        {
+            vol.Required(CONF_WALLS): [dict],
+            vol.Required(CONF_ROTATION): int,
+        }
+    )
+
+    def __call__(self, data: Any) -> list[dict]:
+        """Validate the submitted sensors."""
+        if not isinstance(data, list):
+            raise vol.Invalid("Sensors must be a list")
+        return [validate_sensor(sensor) for sensor in data]
+
+
+def place_sensors(entity_ids: list[str], walls: list[dict]) -> list[dict]:
+    """Spread sensors evenly over the area covered by the walls.
+
+    This only gives new sensors distinct starting positions, to be adjusted in the editor.
+    """
+    xs = [x for wall in walls for x in (wall["x1"], wall["x2"])] or [0, 400]
+    ys = [y for wall in walls for y in (wall["y1"], wall["y2"])] or [0, 300]
+    # A lone straight wall has no area, so keep some room to avoid stacking sensors
+    width = max(max(xs) - min(xs), 100)
+    height = max(max(ys) - min(ys), 100)
+
+    columns = math.ceil(math.sqrt(len(entity_ids)))
+    rows = math.ceil(len(entity_ids) / columns)
+    return [
+        {
+            "entity": entity_id,
+            "x": round(min(xs) + (index % columns + 0.5) * width / columns),
+            "y": round(min(ys) + (index // columns + 0.5) * height / rows),
+        }
+        for index, entity_id in enumerate(entity_ids)
+    ]
+
+
+def walls_schema(walls_json: str) -> vol.Schema:
+    """Return the form schema for editing walls as JSON."""
+    return vol.Schema(
+        {
+            vol.Required(CONF_WALLS, default=walls_json): TextSelector(
+                TextSelectorConfig(type=TextSelectorType.TEXT, multiline=True)
+            ),
+        }
+    )
 
 
 class TemperatureMapConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -108,8 +161,7 @@ class TemperatureMapConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             await self.async_set_unique_id(user_input[CONF_NAME].lower().replace(" ", "_"))
             self._abort_if_unique_id_configured()
 
-            # Move to geometry configuration step
-            return await self.async_step_geometry()
+            return await self.async_step_walls()
 
         data_schema = vol.Schema(
             {
@@ -137,19 +189,36 @@ class TemperatureMapConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             },
         )
 
-    async def async_step_geometry(self, user_input: dict[str, Any] | None = None) -> FlowResult:
-        """Handle the geometry step - walls and sensors."""
+    async def async_step_walls(self, user_input: dict[str, Any] | None = None) -> FlowResult:
+        """Handle the walls step."""
+        errors: dict[str, str] = {}
+        walls_json = "[]"
+
+        if user_input is not None:
+            walls_json = user_input[CONF_WALLS]
+            try:
+                self._config[CONF_WALLS] = validate_walls_json(walls_json)
+                return await self.async_step_sensors()
+            except vol.Invalid as err:
+                errors["base"] = str(err)
+
+        return self.async_show_form(
+            step_id="walls",
+            data_schema=walls_schema(walls_json),
+            errors=errors,
+            description_placeholders={"example": EXAMPLE_WALLS},
+        )
+
+    async def async_step_sensors(self, user_input: dict[str, Any] | None = None) -> FlowResult:
+        """Handle the sensors step.
+
+        This picks sensors without positioning them. The visual editor can't be used here, as
+        the frontend only loads it once the integration is set up.
+        """
         errors: dict[str, str] = {}
 
         if user_input is not None:
-            try:
-                # Validate walls JSON
-                walls = validate_walls_json(user_input[CONF_WALLS])
-
-                # Validate sensors JSON
-                sensors = validate_sensors_json(user_input[CONF_SENSORS])
-
-                # Combine all configuration
+            if entity_ids := user_input[CONF_SENSORS]:
                 name = self._config.pop(CONF_NAME)
 
                 # Store name in data, everything else in options
@@ -158,56 +227,23 @@ class TemperatureMapConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     data={CONF_NAME: name},
                     options={
                         **self._config,
-                        CONF_WALLS: walls,
-                        CONF_SENSORS: sensors,
+                        CONF_SENSORS: place_sensors(entity_ids, self._config[CONF_WALLS]),
                     },
                 )
-
-            except vol.Invalid as err:
-                errors["base"] = str(err)
-
-        # Example JSON for help text
-        example_walls = json.dumps(
-            [
-                {"x1": 50, "y1": 50, "x2": 350, "y2": 50},
-                {"x1": 350, "y1": 50, "x2": 350, "y2": 350},
-            ],
-            indent=2,
-        )
-
-        example_sensors = json.dumps(
-            [
-                {"entity": "sensor.living_room_temp", "x": 100, "y": 100, "label": "Living Room"},
-                {"entity": "sensor.bedroom_temp", "x": 250, "y": 250},
-            ],
-            indent=2,
-        )
-
-        data_schema = vol.Schema(
-            {
-                vol.Required(CONF_WALLS): TextSelector(
-                    TextSelectorConfig(
-                        type=TextSelectorType.TEXT,
-                        multiline=True,
-                    )
-                ),
-                vol.Required(CONF_SENSORS): TextSelector(
-                    TextSelectorConfig(
-                        type=TextSelectorType.TEXT,
-                        multiline=True,
-                    )
-                ),
-            }
-        )
+            errors[CONF_SENSORS] = "no_sensors"
 
         return self.async_show_form(
-            step_id="geometry",
-            data_schema=data_schema,
+            step_id="sensors",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(CONF_SENSORS, default=list): EntitySelector(
+                        EntitySelectorConfig(
+                            domain="sensor", device_class="temperature", multiple=True
+                        )
+                    ),
+                }
+            ),
             errors=errors,
-            description_placeholders={
-                "example_walls": example_walls,
-                "example_sensors": example_sensors,
-            },
         )
 
     async def async_step_import(self, import_config: dict[str, Any]) -> FlowResult:
@@ -258,16 +294,18 @@ class TemperatureMapConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 class TemperatureMapOptionsFlow(config_entries.OptionsFlow):
     """Handle options flow for Temperature Map."""
 
-    def __init__(self) -> None:
-        """Initialize options flow."""
-        self._basic_options: dict[str, Any] = {}
-
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> FlowResult:
-        """Manage the options - basic settings."""
+        """Choose what to edit."""
+        return self.async_show_menu(step_id="init", menu_options=["sensors", "walls", "settings"])
+
+    def _save(self, changes: dict[str, Any]) -> FlowResult:
+        """Save changed options, keeping all the others."""
+        return self.async_create_entry(title="", data={**self.config_entry.options, **changes})
+
+    async def async_step_settings(self, user_input: dict[str, Any] | None = None) -> FlowResult:
+        """Edit the basic settings."""
         if user_input is not None:
-            # Store basic settings and move to geometry step
-            self._basic_options = user_input
-            return await self.async_step_geometry()
+            return self._save(user_input)
 
         # Get current options
         current = self.config_entry.options
@@ -308,71 +346,52 @@ class TemperatureMapOptionsFlow(config_entries.OptionsFlow):
         )
 
         return self.async_show_form(
-            step_id="init",
+            step_id="settings",
             data_schema=data_schema,
         )
 
-    async def async_step_geometry(self, user_input: dict[str, Any] | None = None) -> FlowResult:
-        """Handle geometry options - walls and sensors."""
+    async def async_step_walls(self, user_input: dict[str, Any] | None = None) -> FlowResult:
+        """Edit the walls."""
         errors: dict[str, str] = {}
+        walls_json = json.dumps(self.config_entry.options.get(CONF_WALLS, []), indent=2)
 
         if user_input is not None:
+            walls_json = user_input[CONF_WALLS]
             try:
-                # Validate walls
-                if CONF_WALLS in user_input:
-                    walls = validate_walls_json(user_input[CONF_WALLS])
-                else:
-                    # Keep existing walls
-                    walls = self.config_entry.options[CONF_WALLS]
-
-                # Validate sensors
-                if CONF_SENSORS in user_input:
-                    sensors = validate_sensors_json(user_input[CONF_SENSORS])
-                else:
-                    # Keep existing sensors
-                    sensors = self.config_entry.options[CONF_SENSORS]
-
-                # Merge basic options from step 1 with geometry from step 2
-                all_options = {
-                    **self._basic_options,
-                    CONF_WALLS: walls,
-                    CONF_SENSORS: sensors,
-                }
-
-                # Create the entry with all options
-                return self.async_create_entry(title="", data=all_options)
-
+                return self._save({CONF_WALLS: validate_walls_json(walls_json)})
             except vol.Invalid as err:
                 errors["base"] = str(err)
-                # Fall through to show form again with error
-
-        # Get current geometry as JSON for display
-        current = self.config_entry.options
-        current_walls = json.dumps(current.get(CONF_WALLS, []), indent=2)
-        current_sensors = json.dumps(current.get(CONF_SENSORS, []), indent=2)
-
-        data_schema = vol.Schema(
-            {
-                vol.Optional(CONF_WALLS, default=current_walls): TextSelector(
-                    TextSelectorConfig(
-                        type=TextSelectorType.TEXT,
-                        multiline=True,
-                    )
-                ),
-                vol.Optional(CONF_SENSORS, default=current_sensors): TextSelector(
-                    TextSelectorConfig(
-                        type=TextSelectorType.TEXT,
-                        multiline=True,
-                    )
-                ),
-            }
-        )
 
         return self.async_show_form(
-            step_id="geometry",
-            data_schema=data_schema,
+            step_id="walls",
+            data_schema=walls_schema(walls_json),
             errors=errors,
-            description_placeholders={
-                "info": "Edit the JSON below to modify walls and sensors. Leave unchanged to keep current values.",
-            },
+            description_placeholders={"example": EXAMPLE_WALLS},
+        )
+
+    async def async_step_sensors(self, user_input: dict[str, Any] | None = None) -> FlowResult:
+        """Edit the sensors visually."""
+        errors: dict[str, str] = {}
+        current = self.config_entry.options
+        sensors = current.get(CONF_SENSORS, [])
+
+        if user_input is not None:
+            sensors = user_input[CONF_SENSORS]
+            if sensors:
+                return self._save({CONF_SENSORS: sensors})
+            errors[CONF_SENSORS] = "no_sensors"
+
+        return self.async_show_form(
+            step_id="sensors",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(CONF_SENSORS, default=sensors): SensorMapSelector(
+                        {
+                            CONF_WALLS: current.get(CONF_WALLS, []),
+                            CONF_ROTATION: current.get(CONF_ROTATION, DEFAULT_ROTATION),
+                        }
+                    ),
+                }
+            ),
+            errors=errors,
         )

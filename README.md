@@ -5,7 +5,7 @@ A custom Home Assistant integration that generates temperature heatmap images in
 ## Features
 
 - **Physics-based temperature interpolation** - Heat flows naturally around walls and obstacles using flood-fill pathfinding
-- **Background image generation** - Updates every 15 minutes (configurable) without blocking the UI
+- **Background image generation** - Updates every minute (configurable) if any temperature changed, without blocking the UI
 - **Image entity** - Exposes a standard Home Assistant image entity that can be displayed anywhere
 - **Customizable appearance** - Configure comfort zones, colors, sensor labels, and rotation
 - **Lovelace overlay card** - Optional card with clickable sensor dots for easy access to sensor details
@@ -56,7 +56,7 @@ Add the following to your `configuration.yaml`:
 ```yaml
 temperature_map:
   - name: "Living Room"
-    update_interval: 15  # minutes (optional, default: 15)
+    update_interval: 1  # minutes (optional, default: 1)
     comfort_min_temp: 20  # °C (optional, default: 20)
     comfort_max_temp: 26  # °C (optional, default: 26)
     ambient_temp: 22  # °C (optional, default: 22)
@@ -89,7 +89,7 @@ temperature_map:
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `name` | string | **required** | Unique name for this temperature map |
-| `update_interval` | integer | 15 | Update interval in minutes |
+| `update_interval` | integer | 1 | Update interval in minutes. Nothing is rendered if no temperature changed |
 | `comfort_min_temp` | float | 20 | Minimum comfort temperature (°C). Below this appears blue |
 | `comfort_max_temp` | float | 26 | Maximum comfort temperature (°C). Above this appears red |
 | `ambient_temp` | float | 22 | Ambient temperature for areas without sensor influence |
@@ -230,7 +230,7 @@ If you're migrating from the frontend-only [lovelace-temperature-map](https://gi
 ### Image not updating
 
 1. Check the Home Assistant logs for errors
-2. Verify all sensor entities are available and returning numeric values
+2. Verify all sensor entities are available and returning numeric values. After a restart, sensors are added to the map as soon as they become available
 3. Try manually calling the `temperature_map.refresh` service
 
 ### Sensors not showing valid temperatures
@@ -250,7 +250,7 @@ The integration skips sensors that are unavailable or have non-numeric states. C
 
 - Reduce `update_interval` to update less frequently
 - Simplify wall geometry if very complex
-- The first render may take a few seconds; subsequent renders use cached calculations
+- The first render after a restart, or after moving walls or sensors, may take a few seconds; subsequent renders use cached calculations
 
 ## Development
 
@@ -278,7 +278,8 @@ custom_components/temperature_map/
     ├── types.py         # Data classes
     ├── geometry.py      # Line intersection, wall collision
     ├── distance.py      # Flood fill, distance computation
-    ├── temperature.py   # Temperature interpolation, colors
+    ├── temperature.py   # Sensor influence, colors
+    ├── layers.py        # Cached layers, blending them into a heatmap
     └── renderer.py      # Pillow image generation
 ```
 

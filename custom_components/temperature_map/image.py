@@ -52,6 +52,10 @@ class TemperatureMapImage(CoordinatorEntity[TemperatureMapCoordinator], ImageEnt
         self._attr_name = f"Temperature Map {name}"
         self._attr_unique_id = f"temperature_map_{name.lower().replace(' ', '_')}"
 
+        # The first image is rendered before the entity is created
+        self._last_image: bytes | None = None
+        self._check_image()
+
         # Set device info if needed (for grouping in UI)
         # For now, each temperature map is independent
 
@@ -74,12 +78,16 @@ class TemperatureMapImage(CoordinatorEntity[TemperatureMapCoordinator], ImageEnt
             "rotation": config.get(CONF_ROTATION, 0),
         }
 
+    def _check_image(self) -> None:
+        """Update the timestamp if the image is different, which makes browsers reload it."""
+        if self.coordinator.data != self._last_image:
+            self._last_image = self.coordinator.data
+            self._attr_image_last_updated = dt_util.utcnow()
+
     @callback
     def _handle_coordinator_update(self) -> None:
         """Handle updated data from the coordinator."""
-        # Only update timestamp if we have actual image data
-        if self.coordinator.data is not None:
-            self._attr_image_last_updated = dt_util.utcnow()
+        self._check_image()
         self.async_write_ha_state()
 
     async def async_image(self) -> bytes | None:

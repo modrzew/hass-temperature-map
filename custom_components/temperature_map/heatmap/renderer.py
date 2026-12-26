@@ -8,11 +8,7 @@ from typing import Any
 
 from PIL import Image, ImageDraw, ImageFont
 
-from .distance import compute_distance_grid
-from .temperature import (
-    interpolate_temperature_physics_with_circular_blending,
-    temperature_to_color,
-)
+from .layers import LayersCache
 from .types import TemperatureSensor, Wall
 
 _LOGGER = logging.getLogger(__name__)
@@ -60,6 +56,7 @@ def render_heatmap_image(
     show_names: bool = True,
     show_temps: bool = True,
     rotation: int = 0,
+    cache: LayersCache | None = None,
 ) -> tuple[bytes, list[dict[str, Any]]]:
     """
     Render the complete heatmap image with temperature colors, walls, and sensors.
@@ -73,6 +70,7 @@ def render_heatmap_image(
         show_names: Whether to show sensor names
         show_temps: Whether to show sensor temperatures
         rotation: Image rotation (0, 90, 180, 270)
+        cache: Reuses slow calculations from previous renders of the same map
 
     Returns:
         Tuple of (PNG image as bytes, adjusted sensor coordinates with rotation applied)
@@ -138,39 +136,13 @@ def render_heatmap_image(
         len(sensor_objects),
     )
 
-    # Create image
-    img = Image.new("RGBA", (width, height), (255, 255, 255, 0))
-    pixels = img.load()
-
     # Only render heatmap if we have sensors
     if sensor_objects:
-        _LOGGER.debug("Computing distance grid and rendering heatmap...")
-        # Compute distance grid
-        distance_grid = compute_distance_grid(sensor_objects, wall_objects, width, height)
-
-        # Pre-compute boundary points once (avoid recomputing for each pixel)
-        from .distance import _compute_boundary_points
-
-        boundary_points = _compute_boundary_points(wall_objects, width, height, sensor_objects)
-        _LOGGER.debug("Boundary contains %d points", len(boundary_points))
-
-        # Render heatmap pixel by pixel
-        for y in range(height):
-            for x in range(width):
-                # Check if point is inside boundary (using pre-computed boundary)
-                if f"{int(x)},{int(y)}" in boundary_points:
-                    # Interpolate temperature at this point
-                    temp = interpolate_temperature_physics_with_circular_blending(
-                        x, y, sensor_objects, distance_grid, ambient_temp, wall_objects
-                    )
-
-                    # Convert temperature to color
-                    color = temperature_to_color(temp, comfort_min, comfort_max)
-
-                    # Set pixel color with full opacity
-                    pixels[x, y] = (*color, 255)
+        layers = (cache or LayersCache()).get(wall_objects, width, height)
+        img = layers.render(sensor_objects, ambient_temp, comfort_min, comfort_max)
         _LOGGER.debug("Heatmap rendering complete")
     else:
+        img = Image.new("RGBA", (width, height), (255, 255, 255, 0))
         _LOGGER.info(
             "No sensors available - rendering floor plan only (walls without temperature data)"
         )

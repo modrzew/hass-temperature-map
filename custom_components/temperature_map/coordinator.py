@@ -3,11 +3,20 @@
 from __future__ import annotations
 
 import logging
+import math
 from datetime import timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import (
+    CALLBACK_TYPE,
+    Event,
+    EventStateChangedData,
+    HomeAssistant,
+    State,
+    callback,
+)
+from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .const import (
@@ -30,7 +39,21 @@ from .const import (
     DOMAIN,
 )
 
+if TYPE_CHECKING:
+    from .heatmap.layers import LayersCache
+
 _LOGGER = logging.getLogger(__name__)
+
+
+def _get_temperature(state: State | None) -> float | None:
+    """Return the temperature of a sensor, or None if it doesn't have a valid one."""
+    if state is None:
+        return None
+    try:
+        temp = float(state.state)
+    except ValueError:
+        return None
+    return temp if math.isfinite(temp) else None
 
 
 class TemperatureMapCoordinator(DataUpdateCoordinator[bytes]):
@@ -42,8 +65,6 @@ class TemperatureMapCoordinator(DataUpdateCoordinator[bytes]):
         config_entry: ConfigEntry,
     ) -> None:
         """Initialize the coordinator."""
-        self.config_entry = config_entry
-
         # Get update interval from options
         update_interval_minutes = config_entry.options.get(
             CONF_UPDATE_INTERVAL, DEFAULT_UPDATE_INTERVAL
@@ -52,11 +73,20 @@ class TemperatureMapCoordinator(DataUpdateCoordinator[bytes]):
         super().__init__(
             hass,
             _LOGGER,
+            config_entry=config_entry,
             name=f"{DOMAIN}_{config_entry.data['name']}",
             update_interval=timedelta(minutes=update_interval_minutes),
         )
 
-        self._cached_image: bytes | None = None
+        # What the current image was rendered from
+        self._last_inputs: tuple[list[dict[str, Any]], dict[str, Any]] | None = None
+
+        # Slow calculations that are reused until walls or sensors are moved
+        self._layers_cache: LayersCache | None = None
+
+        # Sensors without a temperature, which are not on the current image
+        self._missing_sensors: set[str] = set()
+        self._unsub_missing_sensors: CALLBACK_TYPE | None = None
 
         # Cache for geometry to detect changes
         self._last_walls: list[dict] | None = None
@@ -97,8 +127,7 @@ class TemperatureMapCoordinator(DataUpdateCoordinator[bytes]):
             _LOGGER.info(
                 "Geometry configuration changed for %s, will recompute distance grid", self.name
             )
-            # The distance grid cache is internal to the renderer
-            # We just need to trigger a refresh
+            self._layers_cache = None
 
         # Immediately refresh to apply new settings
         await self.async_request_refresh()
@@ -115,32 +144,31 @@ class TemperatureMapCoordinator(DataUpdateCoordinator[bytes]):
             total_sensors = len(sensor_configs)
             _LOGGER.debug("Checking %d configured sensors", total_sensors)
 
+            missing_sensors = set()
             for sensor_config in sensor_configs:
                 entity_id = sensor_config["entity"]
                 state = self.hass.states.get(entity_id)
-                if state is None:
-                    _LOGGER.warning("Sensor %s not found in Home Assistant", entity_id)
+                temp = _get_temperature(state)
+                if temp is None:
+                    missing_sensors.add(entity_id)
                     continue
-                if state.state in ("unknown", "unavailable"):
-                    _LOGGER.debug(
-                        "Sensor %s is unavailable (state: %s), skipping", entity_id, state.state
-                    )
-                    continue
-                try:
-                    temp = float(state.state)
-                    sensor_data.append(
-                        {
-                            "entity": entity_id,
-                            "x": sensor_config["x"],
-                            "y": sensor_config["y"],
-                            "temp": temp,
-                            "label": sensor_config.get(
-                                "label", state.attributes.get("friendly_name", entity_id)
-                            ),
-                        }
-                    )
-                except ValueError:
-                    _LOGGER.warning("Invalid temperature value for %s: %s", entity_id, state.state)
+                sensor_data.append(
+                    {
+                        "entity": entity_id,
+                        "x": sensor_config["x"],
+                        "y": sensor_config["y"],
+                        "temp": temp,
+                        "label": sensor_config.get(
+                            "label", state.attributes.get("friendly_name", entity_id)
+                        ),
+                    }
+                )
+            self._watch_missing_sensors(missing_sensors)
+
+            inputs = (sensor_data, dict(config))
+            if self.data is not None and inputs == self._last_inputs:
+                _LOGGER.debug("Nothing changed since the last render, keeping the current image")
+                return self.data
 
             if not sensor_data:
                 _LOGGER.warning(
@@ -171,8 +199,7 @@ class TemperatureMapCoordinator(DataUpdateCoordinator[bytes]):
             self._last_walls = config.get(CONF_WALLS, [])
             self._last_sensors = config.get(CONF_SENSORS, [])
 
-            # Store both image and adjusted sensor coordinates
-            self._cached_image = image_bytes
+            self._last_inputs = inputs
             self._adjusted_sensors = adjusted_sensors
 
             return image_bytes
@@ -181,12 +208,56 @@ class TemperatureMapCoordinator(DataUpdateCoordinator[bytes]):
             _LOGGER.exception("Error rendering heatmap")
             raise UpdateFailed(f"Error rendering heatmap: {err}") from err
 
+    @callback
+    def _watch_missing_sensors(self, missing_sensors: set[str]) -> None:
+        """Refresh as soon as any of the missing sensors gets a temperature.
+
+        After Home Assistant starts, sensors often become available later than this integration.
+        """
+        if missing_sensors == self._missing_sensors:
+            return
+
+        for entity_id in sorted(missing_sensors - self._missing_sensors):
+            state = self.hass.states.get(entity_id)
+            if state is None:
+                _LOGGER.warning("Sensor %s not found in Home Assistant", entity_id)
+            elif state.state in ("unknown", "unavailable"):
+                _LOGGER.debug(
+                    "Sensor %s is unavailable (state: %s), skipping", entity_id, state.state
+                )
+            else:
+                _LOGGER.warning("Invalid temperature value for %s: %s", entity_id, state.state)
+
+        self._missing_sensors = missing_sensors
+        if self._unsub_missing_sensors:
+            self._unsub_missing_sensors()
+            self._unsub_missing_sensors = None
+        if missing_sensors and not self._shutdown_requested:
+            self._unsub_missing_sensors = async_track_state_change_event(
+                self.hass, missing_sensors, self._handle_missing_sensor_change
+            )
+
+    @callback
+    def _handle_missing_sensor_change(self, event: Event[EventStateChangedData]) -> None:
+        """Handle a state change of a sensor that is not on the current image."""
+        if _get_temperature(event.data["new_state"]) is not None:
+            # Requests are debounced, so many sensors starting at once cause few renders
+            self.config_entry.async_create_task(self.hass, self.async_request_refresh())
+
+    async def async_shutdown(self) -> None:
+        """Stop refreshing when the config entry is unloaded."""
+        await super().async_shutdown()
+        self._watch_missing_sensors(set())
+
     def _render_heatmap(self, sensor_data: list[dict]) -> tuple[bytes, list[dict[str, Any]]]:
         """Render the heatmap image (runs in executor thread)."""
         # Import here to avoid blocking the event loop on startup
+        from .heatmap.layers import LayersCache
         from .heatmap.renderer import render_heatmap_image
 
         config = self._config
+        if self._layers_cache is None:
+            self._layers_cache = LayersCache()
 
         return render_heatmap_image(
             walls=config.get(CONF_WALLS, []),
@@ -197,4 +268,5 @@ class TemperatureMapCoordinator(DataUpdateCoordinator[bytes]):
             show_names=config.get(CONF_SHOW_SENSOR_NAMES, DEFAULT_SHOW_SENSOR_NAMES),
             show_temps=config.get(CONF_SHOW_SENSOR_TEMPERATURES, DEFAULT_SHOW_SENSOR_TEMPERATURES),
             rotation=config.get(CONF_ROTATION, DEFAULT_ROTATION),
+            cache=self._layers_cache,
         )

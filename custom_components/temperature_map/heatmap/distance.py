@@ -1,375 +1,188 @@
-"""Distance and boundary calculations for temperature map."""
+"""Distance and boundary calculations for temperature map.
+
+Points of the map are stored in flat, row by row lists: (x, y) is at index y * width + x.
+"""
 
 from __future__ import annotations
 
 import math
-from collections import deque
-from typing import Any
 
 from .geometry import line_intersects_walls
-from .types import DistanceGrid, TemperatureSensor, Wall
+from .types import Wall
+
+INFINITY = float("inf")
+SQRT2 = math.sqrt(2)
+
+# Steps to the neighbors of a point, in the order they are explored. The opposite of step i is
+# step 7 - i.
+STEPS = ((-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1))
+
+
+def find_blocked_steps(
+    walls: list[Wall], width: int, height: int, offset: float = 0.0
+) -> bytearray:
+    """
+    Find which steps between neighboring points are blocked by walls or leave the map.
+
+    Doing it once, and only around the walls, saves checking every wall on each step taken.
+
+    Args:
+        walls: List of walls that block pathfinding
+        width: Width of the map
+        height: Height of the map
+        offset: Where in a pixel its point is: 0 for the corner, 0.5 for the center
+
+    Returns:
+        Bit mask for each point, where bit i is set if STEPS[i] is blocked
+    """
+    blocked = bytearray(width * height)
+
+    for index, (dx, dy) in enumerate(STEPS):
+        bit = 1 << index
+        if dy:
+            row = 0 if dy < 0 else (height - 1) * width
+            for point in range(row, row + width):
+                blocked[point] |= bit
+        if dx:
+            for point in range(0 if dx < 0 else width - 1, width * height, width):
+                blocked[point] |= bit
+
+    for wall in walls:
+        (y1, x1), (y2, x2) = sorted(
+            [(wall.y1 - offset, wall.x1 - offset), (wall.y2 - offset, wall.x2 - offset)]
+        )
+
+        for y in range(max(0, math.floor(y1) - 1), min(height - 1, math.floor(y2)) + 1):
+            # Only look at points close to the part of the wall between this row and the next one
+            if y1 == y2:
+                ends = (x1, x2)
+            else:
+                ends = [
+                    x1 + (x2 - x1) * max(0, min(1, (edge - y1) / (y2 - y1))) for edge in (y, y + 1)
+                ]
+            first_x = max(0, math.floor(min(ends)) - 1)
+            last_x = min(width - 1, math.ceil(max(ends)) + 1)
+
+            for x in range(first_x, last_x + 1):
+                # Walls block both ways, so checking half of the steps is enough
+                for index in range(4, 8):
+                    dx, dy = STEPS[index]
+                    if not (0 <= x + dx < width and y + dy < height):
+                        continue
+                    if line_intersects_walls(
+                        x + offset, y + offset, x + dx + offset, y + dy + offset, [wall]
+                    ):
+                        blocked[y * width + x] |= 1 << index
+                        blocked[(y + dy) * width + x + dx] |= 1 << (7 - index)
+
+    return blocked
 
 
 def flood_fill_distances(
-    sensor_x: float,
-    sensor_y: float,
-    walls: list[Wall],
-    grid_width: int,
-    grid_height: int,
-    grid_scale: int = 1,
-) -> list[list[float]]:
+    sensor_x: float, sensor_y: float, blocked: bytearray, width: int, height: int
+) -> list[float]:
     """
     Flood fill distance computation using BFS.
 
     Args:
         sensor_x: Sensor x coordinate
         sensor_y: Sensor y coordinate
-        walls: List of walls that block pathfinding
-        grid_width: Width of the distance grid
-        grid_height: Height of the distance grid
-        grid_scale: Scale factor for grid resolution
+        blocked: Blocked steps from find_blocked_steps()
+        width: Width of the map
+        height: Height of the map
 
     Returns:
-        2D array of distances from sensor to each grid point
+        Distance from the sensor to each point, infinite for the unreachable ones
     """
-    # Initialize distance grid with infinity
-    distances: list[list[float]] = [
-        [float("inf") for _ in range(grid_width)] for _ in range(grid_height)
+    distances = [INFINITY] * (width * height)
+
+    start_x = max(0, min(round(sensor_x), width - 1))
+    start_y = max(0, min(round(sensor_y), height - 1))
+    start = start_y * width + start_x
+    distances[start] = 0.0
+
+    steps = [
+        (1 << i, dy * width + dx, SQRT2 if dx and dy else 1) for i, (dx, dy) in enumerate(STEPS)
     ]
+    north_west, north, north_east, west, east, south_west, south, south_east = (
+        step for _bit, step, _cost in steps
+    )
 
-    visited: set[str] = set()
-    queue: deque[dict[str, Any]] = deque()
+    # The queue grows while iterating over it
+    queue = [start]
+    add = queue.append
+    for point in queue:
+        distance = distances[point]
+        mask = blocked[point]
 
-    # Convert sensor coordinates to grid coordinates
-    start_gx = max(0, min(round(sensor_x / grid_scale), grid_width - 1))
-    start_gy = max(0, min(round(sensor_y / grid_scale), grid_height - 1))
+        if mask:
+            for bit, step, cost in steps:
+                if not mask & bit and distances[point + step] == INFINITY:
+                    distances[point + step] = distance + cost
+                    add(point + step)
+            continue
 
-    # Start flood fill from sensor position
-    distances[start_gy][start_gx] = 0
-    queue.append({"x": start_gx, "y": start_gy, "distance": 0})
-    visited.add(f"{start_gx},{start_gy}")
-
-    # Flood fill with BFS
-    while queue:
-        current = queue.popleft()
-
-        # Check all 8 directions (including diagonals)
-        directions = [
-            {"dx": -1, "dy": -1, "cost": math.sqrt(2)},
-            {"dx": 0, "dy": -1, "cost": 1},
-            {"dx": 1, "dy": -1, "cost": math.sqrt(2)},
-            {"dx": -1, "dy": 0, "cost": 1},
-            {"dx": 1, "dy": 0, "cost": 1},
-            {"dx": -1, "dy": 1, "cost": math.sqrt(2)},
-            {"dx": 0, "dy": 1, "cost": 1},
-            {"dx": 1, "dy": 1, "cost": math.sqrt(2)},
-        ]
-
-        for dir in directions:
-            new_gx = current["x"] + dir["dx"]
-            new_gy = current["y"] + dir["dy"]
-            key = f"{new_gx},{new_gy}"
-
-            # Check bounds - ensure we can reach all edge pixels
-            if new_gx < 0 or new_gx >= grid_width or new_gy < 0 or new_gy >= grid_height:
-                continue
-            if key in visited:
-                continue
-
-            # Convert back to actual coordinates for wall checking
-            actual_x1 = current["x"] * grid_scale
-            actual_y1 = current["y"] * grid_scale
-            actual_x2 = new_gx * grid_scale
-            actual_y2 = new_gy * grid_scale
-
-            # Check if path is blocked by walls
-            if not line_intersects_walls(actual_x1, actual_y1, actual_x2, actual_y2, walls):
-                new_distance = current["distance"] + dir["cost"] * grid_scale
-
-                if new_distance < distances[new_gy][new_gx]:
-                    distances[new_gy][new_gx] = new_distance
-                    queue.append({"x": new_gx, "y": new_gy, "distance": new_distance})
-                    visited.add(key)
-
-    # Ensure edge pixels are properly covered by adding additional boundary propagation
-    for _pass_num in range(2):
-        for y in range(grid_height):
-            for x in range(grid_width):
-                # If this pixel is still unreachable (Infinity), try to propagate from reachable neighbors
-                if distances[y][x] == float("inf"):
-                    min_neighbor_distance = float("inf")
-
-                    # Check all 8 neighbors
-                    for dy in range(-1, 2):
-                        for dx in range(-1, 2):
-                            if dx == 0 and dy == 0:
-                                continue
-
-                            nx = x + dx
-                            ny = y + dy
-
-                            if 0 <= nx < grid_width and 0 <= ny < grid_height:
-                                if distances[ny][nx] != float("inf"):
-                                    # Check if path from neighbor to current pixel is clear
-                                    actual_x1 = nx * grid_scale
-                                    actual_y1 = ny * grid_scale
-                                    actual_x2 = x * grid_scale
-                                    actual_y2 = y * grid_scale
-
-                                    if not line_intersects_walls(
-                                        actual_x1, actual_y1, actual_x2, actual_y2, walls
-                                    ):
-                                        step_cost = math.sqrt(dx * dx + dy * dy) * grid_scale
-                                        propagated_distance = distances[ny][nx] + step_cost
-                                        min_neighbor_distance = min(
-                                            min_neighbor_distance, propagated_distance
-                                        )
-
-                    if min_neighbor_distance != float("inf"):
-                        distances[y][x] = min_neighbor_distance
+        # Most points are away from walls. This is the same as above, but much faster.
+        straight = distance + 1
+        diagonal = distance + SQRT2
+        if distances[neighbor := point + north_west] == INFINITY:
+            distances[neighbor] = diagonal
+            add(neighbor)
+        if distances[neighbor := point + north] == INFINITY:
+            distances[neighbor] = straight
+            add(neighbor)
+        if distances[neighbor := point + north_east] == INFINITY:
+            distances[neighbor] = diagonal
+            add(neighbor)
+        if distances[neighbor := point + west] == INFINITY:
+            distances[neighbor] = straight
+            add(neighbor)
+        if distances[neighbor := point + east] == INFINITY:
+            distances[neighbor] = straight
+            add(neighbor)
+        if distances[neighbor := point + south_west] == INFINITY:
+            distances[neighbor] = diagonal
+            add(neighbor)
+        if distances[neighbor := point + south] == INFINITY:
+            distances[neighbor] = straight
+            add(neighbor)
+        if distances[neighbor := point + south_east] == INFINITY:
+            distances[neighbor] = diagonal
+            add(neighbor)
 
     return distances
 
 
-def compute_distance_grid(
-    sensors: list[TemperatureSensor], walls: list[Wall], width: int, height: int
-) -> DistanceGrid:
+def flood_fill_interior(
+    sensor_x: float, sensor_y: float, blocked: bytearray, width: int, height: int
+) -> bytearray:
     """
-    Compute distance grid for all sensors.
+    Find the area enclosed by walls that a sensor is in.
 
     Args:
-        sensors: List of sensor positions and temperatures
-        walls: List of walls that block pathfinding
-        width: Canvas width
-        height: Canvas height
+        sensor_x: Sensor x coordinate
+        sensor_y: Sensor y coordinate
+        blocked: Blocked steps from find_blocked_steps(), between centers of pixels
+        width: Width of the map
+        height: Height of the map
 
     Returns:
-        DistanceGrid containing distances for each sensor
+        255 for each point inside the area, 0 for the others
     """
-    # Use highest resolution grid for precise wall alignment
-    grid_scale = 1  # Maximum resolution for perfect wall detection
-    grid_width = math.ceil(width / grid_scale)
-    grid_height = math.ceil(height / grid_scale)
+    interior = bytearray(width * height)
+    x, y = int(sensor_x), int(sensor_y)
+    if not (0 <= x < width and 0 <= y < height):
+        return interior
 
-    distances: list[list[list[float]]] = []
+    steps = [(1 << i, dy * width + dx) for i, (dx, dy) in enumerate(STEPS) if not (dx and dy)]
 
-    for sensor in sensors:
-        sensor_distances = flood_fill_distances(
-            sensor.x, sensor.y, walls, grid_width, grid_height, grid_scale
-        )
-        distances.append(sensor_distances)
+    interior[y * width + x] = 255
+    queue = [y * width + x]
+    for point in queue:
+        mask = blocked[point]
+        for bit, step in steps:
+            if not mask & bit and not interior[point + step]:
+                interior[point + step] = 255
+                queue.append(point + step)
 
-    return DistanceGrid(distances=distances, width=grid_width, height=grid_height)
-
-
-def get_interpolated_distance(x: float, y: float, sensor_index: int, grid: DistanceGrid) -> float:
-    """
-    Get interpolated distance from pre-computed grid using bilinear interpolation.
-
-    Args:
-        x: Point x coordinate
-        y: Point y coordinate
-        sensor_index: Index of the sensor in the distance grid
-        grid: Pre-computed distance grid
-
-    Returns:
-        Interpolated distance value
-    """
-    grid_scale = 1  # Updated to match the new grid scale
-    gx = x / grid_scale
-    gy = y / grid_scale
-
-    # Ensure coordinates are within bounds
-    x1 = max(0, min(int(gx), grid.width - 1))
-    y1 = max(0, min(int(gy), grid.height - 1))
-    x2 = max(0, min(x1 + 1, grid.width - 1))
-    y2 = max(0, min(y1 + 1, grid.height - 1))
-
-    # Clamp fractional parts to valid range
-    fx = max(0, min(gx - x1, 1))
-    fy = max(0, min(gy - y1, 1))
-
-    # Get distance values at the four corners
-    d11 = (
-        grid.distances[sensor_index][y1][x1]
-        if y1 < len(grid.distances[sensor_index]) and x1 < len(grid.distances[sensor_index][y1])
-        else float("inf")
-    )
-    d21 = (
-        grid.distances[sensor_index][y1][x2]
-        if y1 < len(grid.distances[sensor_index]) and x2 < len(grid.distances[sensor_index][y1])
-        else float("inf")
-    )
-    d12 = (
-        grid.distances[sensor_index][y2][x1]
-        if y2 < len(grid.distances[sensor_index]) and x1 < len(grid.distances[sensor_index][y2])
-        else float("inf")
-    )
-    d22 = (
-        grid.distances[sensor_index][y2][x2]
-        if y2 < len(grid.distances[sensor_index]) and x2 < len(grid.distances[sensor_index][y2])
-        else float("inf")
-    )
-
-    # Handle infinity values (unreachable areas)
-    if d11 == float("inf"):
-        return float("inf")
-    if d21 == float("inf"):
-        return d11
-    if d12 == float("inf"):
-        return d11
-    if d22 == float("inf"):
-        return d21
-
-    # Bilinear interpolation
-    d1 = d11 * (1 - fx) + d21 * fx
-    d2 = d12 * (1 - fx) + d22 * fx
-
-    return d1 * (1 - fy) + d2 * fy
-
-
-def is_point_inside_boundary(
-    x: float,
-    y: float,
-    walls: list[Wall],
-    canvas_width: int,
-    canvas_height: int,
-    sensors: list[TemperatureSensor] | None = None,
-) -> bool:
-    """
-    Check if a point is inside the boundary defined by walls and sensor positions.
-
-    Args:
-        x: Point x coordinate
-        y: Point y coordinate
-        walls: List of walls defining boundaries
-        canvas_width: Canvas width
-        canvas_height: Canvas height
-        sensors: List of sensor positions for boundary guidance
-
-    Returns:
-        True if point is inside boundary
-    """
-    if not walls:
-        return True
-
-    if sensors is None:
-        sensors = []
-
-    boundary_points = _compute_boundary_points(walls, canvas_width, canvas_height, sensors)
-    return f"{int(x)},{int(y)}" in boundary_points
-
-
-def _compute_boundary_points(
-    walls: list[Wall], canvas_width: int, canvas_height: int, sensors: list[TemperatureSensor]
-) -> set[str]:
-    """
-    Compute boundary points using flood fill from sensor positions.
-
-    Args:
-        walls: List of walls defining boundaries
-        canvas_width: Canvas width
-        canvas_height: Canvas height
-        sensors: List of sensor positions for boundary guidance
-
-    Returns:
-        Set of boundary point coordinates as strings
-    """
-    boundary_points: set[str] = set()
-
-    if not sensors:
-        # No sensors to guide us - fall back to bounding box
-        all_points = []
-        for wall in walls:
-            all_points.extend([{"x": wall.x1, "y": wall.y1}, {"x": wall.x2, "y": wall.y2}])
-
-        if not all_points:
-            # No walls either - include everything
-            for y in range(canvas_height):
-                for x in range(canvas_width):
-                    boundary_points.add(f"{x},{y}")
-            return boundary_points
-
-        min_x = min(p["x"] for p in all_points)
-        max_x = max(p["x"] for p in all_points)
-        min_y = min(p["y"] for p in all_points)
-        max_y = max(p["y"] for p in all_points)
-
-        for y in range(canvas_height):
-            for x in range(canvas_width):
-                if min_x <= x <= max_x and min_y <= y <= max_y:
-                    boundary_points.add(f"{x},{y}")
-        return boundary_points
-
-    # Use flood fill from sensor locations to determine interior areas
-    grid_scale = 1  # Use 1:1 pixel accuracy for precise boundary detection
-    grid_width = math.ceil(canvas_width / grid_scale)
-    grid_height = math.ceil(canvas_height / grid_scale)
-
-    visited: set[str] = set()
-    queue: deque[dict[str, int]] = deque()
-
-    # Start flood fill from all sensor locations (they're definitely inside)
-    for sensor in sensors:
-        grid_x = int(sensor.x / grid_scale)
-        grid_y = int(sensor.y / grid_scale)
-        if 0 <= grid_x < grid_width and 0 <= grid_y < grid_height:
-            queue.append({"x": grid_x, "y": grid_y})
-
-    # Flood fill to mark all reachable interior points
-    while queue:
-        current = queue.popleft()
-        key = f"{current['x']},{current['y']}"
-
-        if key in visited:
-            continue
-        if (
-            current["x"] < 0
-            or current["x"] >= grid_width
-            or current["y"] < 0
-            or current["y"] >= grid_height
-        ):
-            continue
-
-        visited.add(key)
-
-        # Convert grid coordinates to actual coordinates
-        actual_x = current["x"] * grid_scale + grid_scale / 2
-        actual_y = current["y"] * grid_scale + grid_scale / 2
-
-        # Check all 4 directions
-        directions = [
-            {"dx": -1, "dy": 0},
-            {"dx": 1, "dy": 0},
-            {"dx": 0, "dy": -1},
-            {"dx": 0, "dy": 1},
-        ]
-
-        for dir in directions:
-            new_x = current["x"] + dir["dx"]
-            new_y = current["y"] + dir["dy"]
-            new_key = f"{new_x},{new_y}"
-
-            if new_key in visited:
-                continue
-            if new_x < 0 or new_x >= grid_width or new_y < 0 or new_y >= grid_height:
-                continue
-
-            new_actual_x = new_x * grid_scale + grid_scale / 2
-            new_actual_y = new_y * grid_scale + grid_scale / 2
-
-            # Check if movement is blocked by a wall
-            if not line_intersects_walls(actual_x, actual_y, new_actual_x, new_actual_y, walls):
-                queue.append({"x": new_x, "y": new_y})
-
-    # Mark all points in visited grid cells as interior
-    for y in range(canvas_height):
-        for x in range(canvas_width):
-            grid_x = int(x / grid_scale)
-            grid_y = int(y / grid_scale)
-            grid_key = f"{grid_x},{grid_y}"
-
-            if grid_key in visited:
-                boundary_points.add(f"{x},{y}")
-
-    return boundary_points
+    return interior

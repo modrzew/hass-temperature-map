@@ -158,6 +158,23 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     return True
 
 
+async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Migrate config entries created by older versions."""
+    if entry.version > 1:
+        # Downgraded from an incompatible future version
+        return False
+
+    if entry.minor_version < 2:
+        # The interval is always saved, so maps that used the old default of 15 minutes need to be
+        # moved to the new one
+        options = dict(entry.options)
+        if options.get(CONF_UPDATE_INTERVAL) == 15:
+            options[CONF_UPDATE_INTERVAL] = DEFAULT_UPDATE_INTERVAL
+        hass.config_entries.async_update_entry(entry, options=options, minor_version=2)
+
+    return True
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Temperature Map from a config entry."""
     hass.data.setdefault(DOMAIN, {})

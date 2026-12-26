@@ -4,9 +4,6 @@ from __future__ import annotations
 
 import math
 
-from .distance import get_interpolated_distance
-from .types import DistanceGrid, TemperatureSensor, Wall
-
 
 def temperature_to_color(
     temp: float, comfort_min: float, comfort_max: float
@@ -89,151 +86,26 @@ def temperature_to_color(
         return (red, green, blue)
 
 
-def interpolate_temperature_physics(
-    x: float,
-    y: float,
-    sensors: list[TemperatureSensor],
-    distance_grid: DistanceGrid,
-    ambient_temp: float = 22,
-    walls: list[Wall] | None = None,
-) -> float:
+def sensor_influence(path_distance: float) -> float:
     """
-    Physics-based temperature interpolation using flood fill distances.
-
-    Heat flows naturally around obstacles like water or air.
+    Calculate how much a sensor affects the temperature of a point.
 
     Args:
-        x: Point x coordinate
-        y: Point y coordinate
-        sensors: List of sensor data with positions and temperatures
-        distance_grid: Pre-computed distance grid from flood fill
-        ambient_temp: Default ambient temperature
-        walls: List of walls (for future extensions)
+        path_distance: Distance from the sensor to the point, going around walls
 
     Returns:
-        Interpolated temperature at the given point
+        Weight of the sensor's temperature at that point, 0 if it can't be reached
     """
-    if not sensors:
-        return ambient_temp
+    # If flood fill couldn't reach this point, the sensor has no influence
+    if path_distance == float("inf"):
+        return 0.0
 
-    # Calculate influences using flood fill distances only - no direct line checks
-    # This ensures heat flows naturally around obstacles like water or air
-    sensor_influences = []
-    for index, sensor in enumerate(sensors):
-        path_distance = get_interpolated_distance(x, y, index, distance_grid)
+    # Sensor dominance radius - within this distance, use exact sensor temperature
+    if path_distance <= 8:
+        return 100.0  # High but not overwhelming influence
 
-        # If flood fill couldn't reach this point, the sensor has no influence
-        if path_distance == float("inf"):
-            sensor_influences.append(
-                {
-                    "sensor": sensor,
-                    "influence": 0,
-                    "path_distance": float("inf"),
-                    "effective_distance": float("inf"),
-                }
-            )
-            continue
+    # Gentle exponential decay for natural heat flow around obstacles
+    influence = math.exp(-path_distance * 0.008)
 
-        # Sensor dominance radius - within this distance, use exact sensor temperature
-        dominance_radius = 8  # Smaller radius to match smaller sensor dots
-        if path_distance <= dominance_radius:
-            sensor_influences.append(
-                {
-                    "sensor": sensor,
-                    "influence": 100,  # High but not overwhelming influence
-                    "path_distance": path_distance,
-                    "effective_distance": path_distance,
-                }
-            )
-            continue
-
-        # Natural heat diffusion with gentler decay to allow flow-like spreading
-        min_distance = 1
-        effective_distance = max(path_distance, min_distance)
-
-        # Gentler exponential decay for more natural heat flow
-        decay_factor = 0.008  # Slower decay for better flow around obstacles
-        influence = math.exp(-effective_distance * decay_factor)
-
-        # Additional flow-based influence: heat spreads better in open areas
-        # Bonus influence for sensors that can reach via shorter flood fill paths
-        flow_bonus = 1 + math.exp(-path_distance / 30)  # Bonus decreases with path distance
-
-        sensor_influences.append(
-            {
-                "sensor": sensor,
-                "influence": influence * flow_bonus,
-                "path_distance": path_distance,
-                "effective_distance": effective_distance,
-            }
-        )
-
-    # Filter out unreachable sensors
-    reachable_sensors = [s for s in sensor_influences if s["influence"] > 0]
-
-    # If no sensors can reach this point, use ambient temperature
-    if not reachable_sensors:
-        return ambient_temp
-
-    # Natural temperature blending - no artificial dominance boosts
-    # Heat spreads naturally based on path accessibility
-    total_influence = sum(s["influence"] for s in reachable_sensors)
-
-    # Calculate weighted temperature based on natural flow influences
-    weighted_temp = (
-        sum(s["sensor"].temp * s["influence"] for s in reachable_sensors) / total_influence
-    )
-
-    # Smooth blending with ambient temperature for areas with weak sensor influence
-    influence_threshold = 0.02  # Higher threshold for more natural transitions
-    if total_influence < influence_threshold:
-        blend_factor = (total_influence / influence_threshold) ** 0.5  # Gentler blending curve
-        return weighted_temp * blend_factor + ambient_temp * (1 - blend_factor)
-
-    return weighted_temp
-
-
-def interpolate_temperature_physics_with_circular_blending(
-    x: float,
-    y: float,
-    sensors: list[TemperatureSensor],
-    distance_grid: DistanceGrid,
-    ambient_temp: float,
-    walls: list[Wall],
-) -> float:
-    """
-    Enhanced interpolation with circular blending around sensors to prevent square artifacts.
-
-    Args:
-        x: Point x coordinate
-        y: Point y coordinate
-        sensors: List of sensor data with positions and temperatures
-        distance_grid: Pre-computed distance grid from flood fill
-        ambient_temp: Default ambient temperature
-        walls: List of walls
-
-    Returns:
-        Interpolated temperature with circular blending
-    """
-    # First, check if we're very close to any sensor for circular blending
-    for sensor in sensors:
-        direct_distance = math.sqrt((x - sensor.x) ** 2 + (y - sensor.y) ** 2)
-        blend_radius = 12  # Circular blending radius around sensor
-
-        if direct_distance <= blend_radius:
-            # Get the base interpolated temperature (without this sensor's direct influence)
-            base_temp = interpolate_temperature_physics(
-                x, y, sensors, distance_grid, ambient_temp, walls
-            )
-
-            # Calculate circular blend factor (1.0 at sensor center, 0.0 at blend radius)
-            blend_factor = max(0, (blend_radius - direct_distance) / blend_radius)
-
-            # Apply smooth circular blending curve
-            smooth_blend = blend_factor * blend_factor * (3 - 2 * blend_factor)  # Smoothstep
-
-            # Blend between sensor temperature and base interpolated temperature
-            return sensor.temp * smooth_blend + base_temp * (1 - smooth_blend)
-
-    # If not near any sensor, use normal physics interpolation
-    return interpolate_temperature_physics(x, y, sensors, distance_grid, ambient_temp, walls)
+    # Bonus influence for sensors that are close, decreasing with distance
+    return influence * (1 + math.exp(-path_distance / 30))

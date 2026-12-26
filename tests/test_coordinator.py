@@ -66,6 +66,8 @@ def config_entry():
         },
         source="user",
         unique_id="test_map",
+        discovery_keys={},
+        subentries_data=None,
     )
 
 
@@ -89,6 +91,8 @@ async def test_coordinator_handles_update_interval_change(mock_hass, config_entr
         },
         source="user",
         unique_id="test_map",
+        discovery_keys={},
+        subentries_data=None,
     )
 
     # Update coordinator's reference
@@ -128,6 +132,8 @@ async def test_coordinator_handles_geometry_change(mock_hass, config_entry):
         },
         source="user",
         unique_id="test_map",
+        discovery_keys={},
+        subentries_data=None,
     )
 
     # Update coordinator's reference

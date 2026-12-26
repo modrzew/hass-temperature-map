@@ -32,12 +32,3 @@ class Point:
 
     x: float
     y: float
-
-
-@dataclass
-class DistanceGrid:
-    """Stores distance computations for each sensor."""
-
-    distances: list[list[list[float]]]  # [sensorIndex][y][x] = distance
-    width: int
-    height: int

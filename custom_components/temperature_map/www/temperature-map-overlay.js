@@ -83,7 +83,11 @@ class TemperatureMapOverlay extends HTMLElement {
       return true;
     }
 
-    if (oldImageEntity.attributes.entity_picture !== newImageEntity.attributes.entity_picture) {
+    // Its state is the time of the last image update
+    if (
+      oldImageEntity.state !== newImageEntity.state ||
+      oldImageEntity.attributes.entity_picture !== newImageEntity.attributes.entity_picture
+    ) {
       return true;
     }
 
@@ -113,14 +117,18 @@ class TemperatureMapOverlay extends HTMLElement {
     }
 
     // Set image URL using entity_picture (includes auth token)
-    const imageUrl = entity.attributes.entity_picture;
-    if (!imageUrl) {
+    const entityPicture = entity.attributes.entity_picture;
+    if (!entityPicture) {
       this.image.alt = 'Image not available';
       return;
     }
 
+    // The picture URL stays the same when the image is updated, so add the update time to it
+    const separator = entityPicture.includes('?') ? '&' : '?';
+    const imageUrl = `${entityPicture}${separator}state=${encodeURIComponent(entity.state)}`;
+
     // Only update image src if it changed to avoid unnecessary reloads
-    if (this.image.src !== imageUrl) {
+    if (this.image.getAttribute('src') !== imageUrl) {
       this.image.src = imageUrl;
     }
 

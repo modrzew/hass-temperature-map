@@ -6,6 +6,7 @@ import logging
 from pathlib import Path
 
 import voluptuous as vol
+from homeassistant.components.frontend import add_extra_js_url
 from homeassistant.components.http import StaticPathConfig
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_NAME, Platform
@@ -98,7 +99,7 @@ CONFIG_SCHEMA = vol.Schema(
 
 
 async def _register_frontend_resources(hass: HomeAssistant) -> None:
-    """Register frontend resources for the temperature map overlay card."""
+    """Register frontend resources for the overlay card and the sensor editor."""
     # Get the path to the www directory in this integration
     integration_path = Path(__file__).parent
     www_path = integration_path / "www"
@@ -122,6 +123,11 @@ async def _register_frontend_resources(hass: HomeAssistant) -> None:
             )
         ]
     )
+
+    # The sensor editor is part of the options flow, so it has to be available on every page.
+    # The file's modification time makes browsers pick up a new version after an update.
+    editor_stat = await hass.async_add_executor_job((www_path / "sensor-map-selector.js").stat)
+    add_extra_js_url(hass, f"/{DOMAIN}/sensor-map-selector.js?v={int(editor_stat.st_mtime)}")
 
     _LOGGER.info(
         "Serving temperature map overlay card at /%s/temperature-map-overlay.js "
